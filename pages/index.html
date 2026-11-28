@@ -110,9 +110,9 @@
     <div class="flex-1 flex min-h-0">
       <!-- Left Collapsible Watchlist & Source Health Sidebar -->
       <aside id="sidebar" class="w-64 shrink-0 bg-[#0d131d] border-r border-[#1f2b3d] flex flex-col overflow-y-auto hidden lg:flex">
-        <div class="p-3 border-b border-[#1c2738] flex items-center justify-between">
-          <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Live Watchlist</span>
-          <button id="btn-pin-active" class="text-[11px] px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer" title="Pin currently viewed security to watchlist">+ Pin Current</button>
+        <div class="p-3 border-b border-[#1c2738] flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">Watchlist &amp; Favorites</span>
+          <button id="btn-pin-active" class="text-[11px] px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer whitespace-nowrap" title="Add or remove the currently viewed security from Favorites">☆ Favorite</button>
         </div>
         <div id="watchlist-body" class="flex-1 overflow-y-auto p-2 space-y-3"></div>
         <div class="p-3 border-t border-[#1c2738] bg-[#0a0f17] space-y-1.5">
@@ -878,7 +878,16 @@
     return res;
   }
 
+  const CUSTOM_HITS = (() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('openterm_custom_hits_v1') || '{}');
+      return raw && typeof raw === 'object' ? raw : {};
+    } catch { return {}; }
+  })();
+
   function registerDynamicHit(hit) {
+    if (!hit?.canonicalId) return null;
+    CUSTOM_HITS[hit.canonicalId] = hit;
     if (INSTRUMENTS[hit.canonicalId]) return INSTRUMENTS[hit.canonicalId];
     if (hit.market === 'CN_ASHARE') {
       const { eastmoneySecid, isStar, isChi, isBse, isSse } = hit.meta;
@@ -919,11 +928,18 @@
   }
 
   // Real-Time Coinbase Exchange WebSocket for Live Crypto Ticks
+  let liveCryptoWs = null;
+  function subscribeCoinbaseTicker(coinbaseId) {
+    if (!coinbaseId || !liveCryptoWs || liveCryptoWs.readyState !== 1) return;
+    try { liveCryptoWs.send(JSON.stringify({ type: 'subscribe', product_ids: [coinbaseId], channels: ['ticker'] })); } catch {}
+  }
+
   function startLiveCryptoWS() {
     let ws;
     function connect() {
       try {
         ws = new WebSocket('wss://ws-feed.exchange.coinbase.com');
+        liveCryptoWs = ws;
         ws.onopen = () => {
           SOURCES.coinbase.status = 'ok';
           const pids = Object.values(INSTRUMENTS).filter((i) => i.coinbaseId).map((i) => i.coinbaseId);
@@ -1144,12 +1160,22 @@
     { id: 'BQL', label: 'Quant Console', code: 'BQL' },
   ];
 
-  const savedWatch = (() => { try { return JSON.parse(localStorage.getItem('openterm_watchlist') || 'null'); } catch { return null; } })();
+  const savedFavorites = (() => {
+    try {
+      const f = JSON.parse(localStorage.getItem('openterm_favorites_v1') || 'null');
+      return Array.isArray(f) ? f : [];
+    } catch { return []; }
+  })();
+  // Re-register any custom searched instruments stored in Favorites so they load live prices on boot
+  savedFavorites.forEach((id) => {
+    if (!INSTRUMENTS[id] && CUSTOM_HITS[id]) registerDynamicHit(CUSTOM_HITS[id]);
+  });
 
   const state = {
     layout: 'single', // Clean, spacious default! User can switch to 'split' (2x linked) in 1 click
     activePaneId: 'pane-1',
-    watchlist: Array.isArray(savedWatch) && savedWatch.length ? savedWatch : [...DEFAULT_WATCHLIST],
+    watchlist: [...DEFAULT_WATCHLIST],
+    favorites: savedFavorites.filter((id) => Boolean(INSTRUMENTS[id])),
     panes: [
       { id: 'pane-1', fn: 'GP', instId: 'CR:SPOT:BTC-USD', tf: '1D', osc: 'RSI', overlays: { sma20: true, sma50: true, sma200: false, ema: false, bb: true, vwap: false, vp: true }, compIds: ['CR:SPOT:BTC-USD', 'EQ:US:NVDA', 'EQ:US:AAPL', 'EQ:SSE:600519'] },
       { id: 'pane-2', fn: 'DES', instId: 'CR:SPOT:BTC-USD', tf: '1D', osc: 'MACD', overlays: { sma20: true, sma50: true, sma200: false, ema: false, bb: false, vwap: false, vp: true }, compIds: ['CR:SPOT:BTC-USD', 'EQ:US:NVDA', 'EQ:SSE:600519'] },
@@ -1162,6 +1188,51 @@
     bqlTpl: 'cross_asset',
     showSignalGuide: true,
   };
+
+  function isFavorite(instId) {
+    return state.favorites.includes(instId);
+  }
+
+  function saveFavorites() {
+    try {
+      localStorage.setItem('openterm_favorites_v1', JSON.stringify(state.favorites));
+      const keptHits = {};
+      state.favorites.forEach((id) => { if (CUSTOM_HITS[id]) keptHits[id] = CUSTOM_HITS[id]; });
+      localStorage.setItem('openterm_custom_hits_v1', JSON.stringify(keptHits));
+    } catch {}
+  }
+
+  async function toggleFavorite(instId, hit = null) {
+    if (hit && !INSTRUMENTS[instId]) registerDynamicHit(hit);
+    const inst = INSTRUMENTS[instId];
+    if (!inst) return false;
+    const idx = state.favorites.indexOf(instId);
+    let added = false;
+    if (idx >= 0) {
+      state.favorites.splice(idx, 1);
+    } else {
+      state.favorites.unshift(instId);
+      added = true;
+    }
+    saveFavorites();
+    renderWatchlist();
+    // Sync any header star buttons in-place without destroying active TradingView chart
+    document.querySelectorAll(`[data-toggle-fav="${CSS.escape(instId)}"]`).forEach((el) => {
+      if (el.dataset.favStyle === 'header') {
+        el.innerHTML = added ? '★ Favorited' : '☆ Add Favorite';
+        el.className = `text-xs px-2.5 py-1 rounded-md border cursor-pointer transition-colors ${added ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 font-semibold' : 'bg-[#162033] text-slate-300 border-[#26354d] hover:border-amber-500/40 hover:text-amber-300'}`;
+      }
+    });
+    if (added) {
+      if (inst.coinbaseId) subscribeCoinbaseTicker(inst.coinbaseId);
+      if (!inst.last) {
+        await ensureInstrumentLoaded(inst, '1D');
+        updateWatchlistPricesOnly();
+        renderWatchlist();
+      }
+    }
+    return added;
+  }
 
   let activeChartHandles = {}; // Cleanly destroy Lightweight Charts before re-renders
 
@@ -1794,16 +1865,61 @@
   }
 
   function updateWatchlistPricesOnly() {
-    state.watchlist.forEach((id) => {
-      const inst = INSTRUMENTS[id], el = document.getElementById(`wl-px-${id.replace(/:/g, '_')}`);
-      if (!inst?.last || !el) return;
+    const allIds = new Set([...state.favorites, ...state.watchlist]);
+    allIds.forEach((id) => {
+      const inst = INSTRUMENTS[id];
+      if (!inst?.last) return;
       const chg = ((inst.last.close - inst.prevClose) / (inst.prevClose || 1)) * 100;
-      el.innerHTML = `<div class="text-slate-100 font-semibold">${fmtPx(inst.last.close, inst.ccy)}</div><div class="text-[11px] ${chg >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%</div>`;
+      const html = `<div class="text-slate-100 font-semibold">${fmtPx(inst.last.close, inst.ccy)}</div><div class="text-[11px] ${chg >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%</div>`;
+      document.querySelectorAll(`[data-wl-px="${CSS.escape(id)}"]`).forEach((el) => { el.innerHTML = html; });
     });
+  }
+
+  function renderWatchRow(id, activeInstId, opts = {}) {
+    const i = INSTRUMENTS[id]; if (!i) return '';
+    const active = id === activeInstId;
+    const fav = isFavorite(id);
+    const chg = i.last ? ((i.last.close - i.prevClose) / (i.prevClose || 1)) * 100 : null;
+    const mktTag = i.market === 'CN_ASHARE' ? 'CN' : i.market === 'CRYPTO' ? 'CR' : i.market;
+    return `
+      <div class="group flex items-center gap-1 rounded-md pr-1 transition-colors ${active ? 'bg-amber-500/15 border border-amber-500/40' : 'hover:bg-[#151f2f] border border-transparent'}">
+        <button type="button" data-pick-inst="${escHtml(id)}" class="flex-1 min-w-0 px-2 py-1.5 flex items-center justify-between gap-2 text-left cursor-pointer">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span class="mono font-semibold text-xs ${active ? 'text-amber-300' : 'text-slate-200'} truncate">${escHtml(i.symbol)}</span>
+              ${opts.showBadge ? `<span class="mono text-[9px] px-1 py-0.2 rounded bg-[#162235] text-sky-300 shrink-0">${mktTag}</span>` : ''}
+            </div>
+            <div class="text-[11px] text-slate-400 truncate">${escHtml(i.localName || i.name)}</div>
+          </div>
+          <div data-wl-px="${escHtml(id)}" class="mono text-right text-xs shrink-0">
+            ${i.last ? `<div class="text-slate-100 font-semibold">${fmtPx(i.last.close, i.ccy)}</div><div class="text-[11px] ${chg >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%</div>` : '<span class="text-slate-500">…</span>'}
+          </div>
+        </button>
+        <button type="button" data-toggle-fav="${escHtml(id)}" title="${fav ? 'Remove from Favorites' : 'Add to Favorites'}" class="px-1.5 py-1 rounded text-xs cursor-pointer shrink-0 transition-colors ${opts.inFavSection ? 'text-amber-400 hover:text-rose-400 hover:bg-rose-500/15' : (fav ? 'text-amber-400 hover:text-amber-200' : 'text-slate-600 opacity-60 group-hover:opacity-100 hover:text-amber-300')}">${opts.inFavSection ? '×' : (fav ? '★' : '☆')}</button>
+      </div>`;
   }
 
   function renderWatchlist() {
     const activeInstId = (state.panes.find((p) => p.id === state.activePaneId) || state.panes[0]).instId;
+    const pinBtn = document.getElementById('btn-pin-active');
+    if (pinBtn) {
+      const activeFav = isFavorite(activeInstId);
+      pinBtn.textContent = activeFav ? '★ Favorited' : '☆ Favorite';
+      pinBtn.className = `text-[11px] px-2 py-0.5 rounded border cursor-pointer whitespace-nowrap transition-colors ${activeFav ? 'bg-amber-500/25 text-amber-200 border-amber-400/50 font-semibold' : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/30'}`;
+    }
+
+    const favIds = state.favorites.filter((id) => Boolean(INSTRUMENTS[id]));
+    const favHtml = `
+      <div class="rounded-lg bg-[#0a101a] border border-amber-500/25 p-1.5 space-y-1">
+        <div class="px-1.5 py-0.5 flex items-center justify-between">
+          <span class="text-[10.5px] font-bold uppercase tracking-wider text-amber-300">★ Favorites</span>
+          <span class="mono text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300">${favIds.length}</span>
+        </div>
+        ${favIds.length
+          ? `<div class="space-y-0.5">${favIds.map((id) => renderWatchRow(id, activeInstId, { showBadge: true, inFavSection: true })).join('')}</div>`
+          : `<div class="px-2 py-2 text-[11px] text-slate-400 leading-relaxed">Search any stock or crypto above and click <span class="text-amber-300 font-semibold">☆ Favorite</span> to pin it here.</div>`}
+      </div>`;
+
     const groups = [
       ['Crypto 24/7', state.watchlist.filter((id) => INSTRUMENTS[id]?.market === 'CRYPTO')],
       ['US Equities', state.watchlist.filter((id) => INSTRUMENTS[id]?.market === 'US')],
@@ -1811,25 +1927,11 @@
       ['Hong Kong (HKEX)', state.watchlist.filter((id) => INSTRUMENTS[id]?.market === 'HK')],
     ].filter(([, ids]) => ids.length);
 
-    document.getElementById('watchlist-body').innerHTML = groups.map(([title, ids]) => `
+    document.getElementById('watchlist-body').innerHTML = favHtml + groups.map(([title, ids]) => `
       <div>
         <div class="px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">${title}</div>
         <div class="space-y-0.5">
-          ${ids.map((id) => {
-            const i = INSTRUMENTS[id]; if (!i) return '';
-            const active = id === activeInstId;
-            const chg = i.last ? ((i.last.close - i.prevClose) / (i.prevClose || 1)) * 100 : null;
-            return `
-              <button data-pick-inst="${id}" class="w-full px-2.5 py-2 rounded-md flex items-center justify-between gap-2 text-left cursor-pointer transition-colors ${active ? 'bg-amber-500/15 border border-amber-500/40' : 'hover:bg-[#151f2f] border border-transparent'}">
-                <div class="min-w-0">
-                  <div class="mono font-semibold text-xs ${active ? 'text-amber-300' : 'text-slate-200'} truncate">${i.symbol}</div>
-                  <div class="text-[11px] text-slate-400 truncate">${i.localName || i.name}</div>
-                </div>
-                <div id="wl-px-${id.replace(/:/g, '_')}" class="mono text-right text-xs shrink-0">
-                  ${i.last ? `<div class="text-slate-100 font-semibold">${fmtPx(i.last.close, i.ccy)}</div><div class="text-[11px] ${chg >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%</div>` : '<span class="text-slate-500">…</span>'}
-                </div>
-              </button>`;
-          }).join('')}
+          ${ids.map((id) => renderWatchRow(id, activeInstId)).join('')}
         </div>
       </div>`).join('');
   }
@@ -1850,6 +1952,7 @@
       const inst = INSTRUMENTS[pane.instId] || INSTRUMENTS['CR:SPOT:BTC-USD'];
       const chg = inst.last ? inst.last.close - inst.prevClose : 0;
       const chgPct = inst.last && inst.prevClose ? (chg / inst.prevClose) * 100 : 0;
+      const fav = isFavorite(inst.id);
 
       let body = '';
       if (pane.fn === 'GP') body = renderGpView(pane, inst);
@@ -1870,12 +1973,13 @@
             <div class="flex items-center gap-3 flex-wrap">
               <div>
                 <div class="flex items-center gap-2 flex-wrap">
-                  <span class="mono text-lg font-bold text-amber-300">${inst.symbol}</span>
-                  <span class="text-base font-semibold text-slate-100">${inst.name}</span>
-                  ${inst.localName && inst.localName !== inst.name ? `<span class="text-sm text-sky-300">${inst.localName}</span>` : ''}
-                  <span class="mono text-[11px] px-2 py-0.5 rounded bg-[#182336] text-slate-300">${inst.exchange}</span>
+                  <span class="mono text-lg font-bold text-amber-300">${escHtml(inst.symbol)}</span>
+                  <span class="text-base font-semibold text-slate-100">${escHtml(inst.name)}</span>
+                  ${inst.localName && inst.localName !== inst.name ? `<span class="text-sm text-sky-300">${escHtml(inst.localName)}</span>` : ''}
+                  <span class="mono text-[11px] px-2 py-0.5 rounded bg-[#182336] text-slate-300">${escHtml(inst.exchange)}</span>
+                  <button type="button" data-toggle-fav="${escHtml(inst.id)}" data-fav-style="header" class="text-xs px-2.5 py-1 rounded-md border cursor-pointer transition-colors ${fav ? 'bg-amber-500/20 text-amber-300 border-amber-500/50 font-semibold' : 'bg-[#162033] text-slate-300 border-[#26354d] hover:border-amber-500/40 hover:text-amber-300'}">${fav ? '★ Favorited' : '☆ Add Favorite'}</button>
                 </div>
-                <div class="text-xs text-slate-400 mt-0.5">${inst.sector} · ${inst.settlement} · <span class="text-emerald-400">${inst.liveSource || 'Connecting live feeds…'}</span></div>
+                <div class="text-xs text-slate-400 mt-0.5">${escHtml(inst.sector)} · ${escHtml(inst.settlement)} · <span class="text-emerald-400">${escHtml(inst.liveSource || 'Connecting live feeds…')}</span></div>
               </div>
             </div>
             <div class="text-right mono">
@@ -1925,11 +2029,7 @@
 
   document.getElementById('btn-pin-active').addEventListener('click', () => {
     const activeId = (state.panes.find((p) => p.id === state.activePaneId) || state.panes[0]).instId;
-    if (!state.watchlist.includes(activeId)) {
-      state.watchlist.unshift(activeId);
-      try { localStorage.setItem('openterm_watchlist', JSON.stringify(state.watchlist)); } catch {}
-      renderWatchlist();
-    }
+    void toggleFavorite(activeId);
   });
 
   document.getElementById('btn-refresh-all').addEventListener('click', () => void refreshAll());
@@ -1938,6 +2038,12 @@
     const paneBox = e.target.closest('[data-pane-box]');
     if (paneBox && paneBox.dataset.paneBox !== state.activePaneId) {
       state.activePaneId = paneBox.dataset.paneBox;
+    }
+    const favBtn = e.target.closest('[data-toggle-fav]');
+    if (favBtn) {
+      e.stopPropagation();
+      void toggleFavorite(favBtn.dataset.toggleFav);
+      return;
     }
     const pickRow = e.target.closest('[data-pick-inst]');
     if (pickRow) { void selectInstrument(pickRow.dataset.pickInst); return; }
@@ -2032,22 +2138,30 @@
   const dropdown = document.getElementById('cmd-dropdown');
   let acItems = [], acSel = 0, acTimer = null, acSeq = 0;
 
+  let acLastStatus = '';
   function renderDropdown(statusText = '') {
+    acLastStatus = statusText;
     if (!acItems.length && !statusText) { dropdown.classList.add('hidden'); return; }
     dropdown.innerHTML = `
       <div class="px-3 py-1.5 bg-[#0b1019] border-b border-[#223045] flex justify-between text-[11px] text-slate-400">
-        <span>${statusText || 'Global Live Search · US Equities · China A-Shares · HKEX · 500+ Crypto'}</span>
-        <span class="mono">↑↓ Navigate · Enter Open</span>
+        <span>${escHtml(statusText || 'Global Live Search · US Equities · China A-Shares · HKEX · 500+ Crypto')}</span>
+        <span class="mono">↑↓ Navigate · Enter Open · ☆ Pin to Left Panel</span>
       </div>
-      ${acItems.map((it, idx) => `
-        <button type="button" data-ac-idx="${idx}" class="w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs cursor-pointer border-b border-[#182233] ${idx === acSel ? 'bg-[#1a263a]' : 'hover:bg-[#152031]'}">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="mono text-[10px] px-1.5 py-0.5 rounded bg-[#0c121c] border border-[#2a3b55] text-sky-300 shrink-0">${it.badge}</span>
-            <span class="mono font-bold text-amber-300 shrink-0">${it.symbol}</span>
-            <span class="text-slate-300 truncate">${it.name}</span>
-          </div>
-          <span class="mono text-[10px] text-slate-500 shrink-0">Open Chart →</span>
-        </button>`).join('')}`;
+      ${acItems.map((it, idx) => {
+        const fav = isFavorite(it.canonicalId);
+        return `
+        <div class="flex items-center justify-between gap-2 border-b border-[#182233] pr-2.5 ${idx === acSel ? 'bg-[#1a263a]' : 'hover:bg-[#152031]'}">
+          <button type="button" data-ac-idx="${idx}" class="flex-1 min-w-0 px-3 py-2 flex items-center justify-between gap-2 text-left text-xs cursor-pointer">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="mono text-[10px] px-1.5 py-0.5 rounded bg-[#0c121c] border border-[#2a3b55] text-sky-300 shrink-0">${escHtml(it.badge)}</span>
+              <span class="mono font-bold text-amber-300 shrink-0">${escHtml(it.symbol)}</span>
+              <span class="text-slate-300 truncate">${escHtml(it.name)}</span>
+            </div>
+            <span class="mono text-[10px] text-slate-500 shrink-0 hidden sm:inline">Open →</span>
+          </button>
+          <button type="button" data-ac-fav="${idx}" title="${fav ? 'Remove from Favorites' : 'Add to Favorites on left panel'}" class="px-2 py-1 rounded text-[11px] font-medium cursor-pointer shrink-0 border transition-colors ${fav ? 'bg-amber-500/20 text-amber-300 border-amber-500/50' : 'bg-[#0c121c] text-slate-300 border-[#2a3b55] hover:border-amber-400/50 hover:text-amber-300'}">${fav ? '★ Favorited' : '☆ Favorite'}</button>
+        </div>`;
+      }).join('')}`;
     dropdown.classList.remove('hidden');
   }
 
@@ -2093,7 +2207,20 @@
 
   dropdown.addEventListener('mousedown', (e) => {
     const b = e.target.closest('button');
-    if (b?.dataset.acIdx !== undefined) { e.preventDefault(); void pickAcItem(acItems[Number(b.dataset.acIdx)]); }
+    if (!b) return;
+    if (b.dataset.acFav !== undefined) {
+      e.preventDefault();
+      e.stopPropagation();
+      const it = acItems[Number(b.dataset.acFav)];
+      if (it) {
+        void toggleFavorite(it.canonicalId, it.hit || null).then(() => {
+          if (!dropdown.classList.contains('hidden')) renderDropdown(acLastStatus);
+        });
+        renderDropdown(acLastStatus);
+      }
+      return;
+    }
+    if (b.dataset.acIdx !== undefined) { e.preventDefault(); void pickAcItem(acItems[Number(b.dataset.acIdx)]); }
   });
   cmdInput.addEventListener('focus', onSearchInput);
   cmdInput.addEventListener('input', onSearchInput);
