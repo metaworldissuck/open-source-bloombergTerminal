@@ -681,19 +681,144 @@
             .forEach((t) => OKX_SPOT_CATALOG.push({ base: t.instId.split('-')[0], instId: t.instId, last: Number(t.last || 0) }));
         }
       }).catch(() => {}),
-      // Real-Time 7x24 Live Financial News Wire (EastMoney JSONP)
-      fetchJsonp('https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=20&req_trace=1', 'callback', 5000)
+      // Real-Time Multi-Source Live News Wire (4 independent CORS-verified feeds!)
+      fetchLiveNewsWire(),
+    ]);
+  }
+
+  function scoreNewsSentiment(text) {
+    const lo = (text || '').toLowerCase();
+    const posEn = ['surge', 'rally', 'beat', 'record', 'growth', 'upgrade', 'bullish', 'gain', 'inflow', 'profit', 'approval', 'rise', 'higher', 'strong', 'buyback'];
+    const negEn = ['drop', 'plunge', 'hack', 'crash', 'down', 'fall', 'miss', 'lawsuit', 'probe', 'warning', 'bearish', 'risk', 'slump', 'fear', 'outflow', 'selloff'];
+    const posZh = ['回暖', '增长', '上涨', '上调', '利好', '净流入', '创新高', '突破', '复苏', '超预期', '回购', '分红', '支撑', '扩产'];
+    const negZh = ['下跌', '暴跌', '下滑', '风险', '下调', '净流出', '警告', '袭击', '拦截', '冲突', '亏损', '违规', '调查', '承压'];
+    let score = 0;
+    posEn.forEach((w) => { if (lo.includes(w)) score += 1; });
+    negEn.forEach((w) => { if (lo.includes(w)) score -= 1; });
+    posZh.forEach((w) => { if (text.includes(w)) score += 1; });
+    negZh.forEach((w) => { if (text.includes(w)) score -= 1; });
+    if (score >= 1) return { label: 'BULLISH', score: Math.min(0.95, 0.35 + score * 0.2) };
+    if (score <= -1) return { label: 'BEARISH', score: Math.max(-0.95, -0.35 + score * 0.2) };
+    return { label: 'NEUTRAL', score: 0 };
+  }
+
+  function escHtml(s) {
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  async function fetchJsonTimeout(url, ms = 7000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    try {
+      const r = await fetch(url, { signal: ctrl.signal });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return await r.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function fetchLiveNewsWire() {
+    MARKET_EXTRAS.newsLoading = true;
+    MARKET_EXTRAS.newsError = null;
+    const collected = [];
+    const publishIncremental = () => {
+      if (!collected.length) return;
+      MARKET_EXTRAS.liveNews = [...collected].sort((a, b) => b.ts - a.ts);
+      if (state.panes.some((p) => p.fn === 'NEWS')) renderWorkspace();
+    };
+
+    const tasks = [
+      // 1. EastMoney 7x24 Live Financial Wire (direct CORS fetch!)
+      fetchJsonTimeout('https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_724&fastColumn=102&sortEnd=&pageSize=18&req_trace=1')
         .then((d) => {
           const list = d?.data?.fastNewsList;
-          if (Array.isArray(list) && list.length) {
+          if (Array.isArray(list)) {
             SOURCES.eastmoney.status = 'ok';
-            MARKET_EXTRAS.liveNews = list.map((n) => ({
-              id: n.code, time: n.showTime, title: n.title || n.digest || '', summary: n.summary || n.digest || '',
-              stocks: Array.isArray(n.stockList) ? n.stockList : [],
-            }));
+            list.forEach((n) => {
+              const title = n.title || (n.summary || '').slice(0, 90);
+              const summary = n.summary || n.digest || '';
+              if (!title && !summary) return;
+              const sent = scoreNewsSentiment(`${title} ${summary}`);
+              collected.push({
+                id: `em-${n.code}`, source: 'EastMoney 7×24', lang: 'zh',
+                ts: new Date(String(n.showTime || '').replace(' ', 'T') + '+08:00').getTime() || Date.now(),
+                timeLabel: n.showTime || '', title, summary, url: n.url || '',
+                sentiment: sent.label, score: sent.score,
+              });
+            });
+            publishIncremental();
           }
         }).catch(() => {}),
-    ]);
+
+      // 2. WallstreetCN 华尔街见闻 7x24 Global Macro Wire (CORS enabled!)
+      fetchJsonTimeout('https://api-one-wscn.awtmt.com/apiv1/content/lives?channel=global-channel&limit=18')
+        .then((d) => {
+          const items = d?.data?.items;
+          if (Array.isArray(items)) {
+            items.forEach((n) => {
+              const txt = (n.content_text || '').trim();
+              if (!txt) return;
+              const ts = Number(n.display_time || 0) * 1000 || Date.now();
+              const sent = scoreNewsSentiment(txt);
+              collected.push({
+                id: `wscn-${n.id}`, source: 'WallstreetCN 华尔街见闻', lang: 'zh', ts,
+                timeLabel: new Date(ts).toISOString().slice(0, 16).replace('T', ' ') + ' UTC',
+                title: n.title || txt.slice(0, 88) + (txt.length > 88 ? '…' : ''),
+                summary: txt, url: n.uri || '', sentiment: sent.label, score: sent.score,
+              });
+            });
+            publishIncremental();
+          }
+        }).catch(() => {}),
+
+      // 3. Yahoo Finance Live US Equities Headlines (via rss2json CORS)
+      fetchJsonTimeout('https://api.rss2json.com/v1/api.json?rss_url=' + encodeURIComponent('https://feeds.finance.yahoo.com/rss/2.0/headline?s=AAPL,NVDA,MSFT,TSLA,SPY&region=US&lang=en-US'))
+        .then((d) => {
+          if (d?.status === 'ok' && Array.isArray(d.items)) {
+            d.items.forEach((n, idx) => {
+              const ts = new Date((n.pubDate || '').replace(' ', 'T') + 'Z').getTime() || Date.now();
+              const cleanDesc = (n.description || '').replace(/<[^>]+>/g, '').trim();
+              const sent = scoreNewsSentiment(`${n.title} ${cleanDesc}`);
+              collected.push({
+                id: `yf-${idx}-${ts}`, source: 'Yahoo Finance US', lang: 'en', ts,
+                timeLabel: (n.pubDate || '').slice(0, 16) + ' UTC',
+                title: n.title || '', summary: cleanDesc, url: n.link || '',
+                sentiment: sent.label, score: sent.score,
+              });
+            });
+            publishIncremental();
+          }
+        }).catch(() => {}),
+
+      // 4. CoinDesk Live Crypto Breaking News (via rss2json CORS)
+      fetchJsonTimeout('https://api.rss2json.com/v1/api.json?rss_url=' + encodeURIComponent('https://www.coindesk.com/arc/outboundfeeds/rss/'))
+        .then((d) => {
+          if (d?.status === 'ok' && Array.isArray(d.items)) {
+            d.items.forEach((n, idx) => {
+              const ts = new Date((n.pubDate || '').replace(' ', 'T') + 'Z').getTime() || Date.now();
+              const cleanDesc = (n.description || '').replace(/<[^>]+>/g, '').trim();
+              const sent = scoreNewsSentiment(`${n.title} ${cleanDesc}`);
+              collected.push({
+                id: `cd-${idx}-${ts}`, source: 'CoinDesk Crypto', lang: 'en', ts,
+                timeLabel: (n.pubDate || '').slice(0, 16) + ' UTC',
+                title: n.title || '', summary: cleanDesc, url: n.link || '',
+                sentiment: sent.label, score: sent.score,
+              });
+            });
+            publishIncremental();
+          }
+        }).catch(() => {}),
+    ];
+
+    await Promise.all(tasks);
+    collected.sort((a, b) => b.ts - a.ts);
+    MARKET_EXTRAS.liveNews = collected;
+    MARKET_EXTRAS.newsLoading = false;
+    if (!collected.length) {
+      MARKET_EXTRAS.newsError = 'Unable to reach external news endpoints from this network. Click Refresh News to retry.';
+    }
+    if (state.panes.some((p) => p.fn === 'NEWS')) renderWorkspace();
   }
 
   // Universal Live Search across US Stocks, China A-Shares, HKEX, and 500+ Crypto Pairs
@@ -1503,14 +1628,63 @@
   }
 
   function renderNewsView() {
-    const items = MARKET_EXTRAS.liveNews;
-    if (!items.length) return `<div class="p-6 text-slate-400 mono text-xs animate-pulse">Fetching live 7×24 financial news wire...</div>`;
+    const all = MARKET_EXTRAS.liveNews || [];
+    const nf = state.newsFilter || { lang: 'all', sent: 'all', kw: '' };
+    const filtered = all.filter((n) => {
+      if (nf.lang !== 'all' && n.lang !== nf.lang) return false;
+      if (nf.sent !== 'all' && n.sentiment !== nf.sent) return false;
+      if (nf.kw && !`${n.title} ${n.summary} ${n.source}`.toLowerCase().includes(nf.kw.toLowerCase())) return false;
+      return true;
+    });
+    const bullCnt = filtered.filter((x) => x.sentiment === 'BULLISH').length;
+    const bearCnt = filtered.filter((x) => x.sentiment === 'BEARISH').length;
+
     return `
-      <div class="p-4 space-y-2.5 overflow-y-auto h-full">
-        <div class="flex items-center justify-between"><span class="font-semibold text-slate-100">Live 7×24 Global & China Financial News Wire (EastMoney Real-Time)</span><span class="mono text-xs text-emerald-400">${items.length} Live Bulletins</span></div>
-        <div class="divide-y divide-[#1a2436] rounded-lg border border-[#1f2c40] bg-[#0c121c]">
-          ${items.map((n) => `<article class="p-3 hover:bg-[#121b2a] transition-colors space-y-1"><div class="mono text-[11px] text-amber-300">${n.time}</div><div class="font-medium text-slate-100">${n.title || n.summary.slice(0, 90)}</div>${n.summary && n.summary !== n.title ? `<p class="text-xs text-slate-400 leading-relaxed">${n.summary}</p>` : ''}</article>`).join('')}
+      <div class="p-4 space-y-3 overflow-y-auto h-full">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <div class="flex rounded-md overflow-hidden border border-[#26354d] bg-[#080c13] text-xs">
+              ${[['all', 'All Languages'], ['en', 'English (US & Crypto)'], ['zh', '中文 (A股 & 宏观)']].map(([k, lbl]) => `<button data-news-lang="${k}" class="px-2.5 py-1 cursor-pointer ${nf.lang === k ? 'bg-amber-500 text-black font-bold' : 'text-slate-400 hover:text-slate-100'}">${lbl}</button>`).join('')}
+            </div>
+            <div class="flex rounded-md overflow-hidden border border-[#26354d] bg-[#080c13] text-xs">
+              ${[['all', 'All'], ['BULLISH', 'Bullish'], ['BEARISH', 'Bearish']].map(([k, lbl]) => `<button data-news-sent="${k}" class="px-2 py-1 cursor-pointer ${nf.sent === k ? 'bg-sky-500/25 text-sky-300 font-bold' : 'text-slate-400 hover:text-slate-100'}">${lbl}</button>`).join('')}
+            </div>
+            <input id="news-kw-input" type="text" value="${escHtml(nf.kw || '')}" placeholder="Filter keyword..." class="px-2.5 py-1 rounded-md bg-[#080c13] border border-[#26354d] text-xs text-slate-200 placeholder-slate-500 outline-none focus:border-amber-400 w-40" />
+          </div>
+          <div class="flex items-center gap-2 mono text-xs">
+            <span class="text-emerald-400">Bull ${bullCnt}</span>
+            <span class="text-rose-400">Bear ${bearCnt}</span>
+            <span class="text-slate-400">${filtered.length} articles</span>
+            <button data-refresh-news="1" class="px-2.5 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 cursor-pointer">↻ Refresh News</button>
+          </div>
         </div>
+
+        ${MARKET_EXTRAS.newsLoading && !all.length ? `<div class="p-6 text-center text-slate-400 mono text-xs animate-pulse">Fetching live news from EastMoney 7×24, WallstreetCN, Yahoo Finance US & CoinDesk...</div>` : ''}
+        ${MARKET_EXTRAS.newsError && !all.length ? `<div class="p-4 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs">${escHtml(MARKET_EXTRAS.newsError)}</div>` : ''}
+
+        ${filtered.length ? `
+          <div class="divide-y divide-[#1a2436] rounded-lg border border-[#1f2c40] bg-[#0c121c]">
+            ${filtered.map((n) => {
+              const sBadge = n.sentiment === 'BULLISH' ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : n.sentiment === 'BEARISH' ? 'bg-rose-500/15 text-rose-300 border-rose-500/30' : 'bg-slate-700/30 text-slate-400 border-slate-600/30';
+              const safeUrl = /^https?:\/\//i.test(n.url || '') ? escHtml(n.url) : '';
+              const safeTitle = escHtml(n.title);
+              const safeSummary = escHtml((n.summary || '').slice(0, 260)) + ((n.summary || '').length > 260 ? '…' : '');
+              return `
+                <article class="p-3.5 hover:bg-[#121b2a] transition-colors space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2 mono text-[11px]">
+                    <div class="flex items-center gap-2">
+                      <span class="px-1.5 py-0.5 rounded bg-[#162133] text-sky-300 font-medium">${escHtml(n.source)}</span>
+                      <span class="text-slate-400">${escHtml(n.timeLabel)}</span>
+                    </div>
+                    <span class="px-1.5 py-0.5 rounded border text-[10px] ${sBadge}">${n.sentiment}</span>
+                  </div>
+                  <div class="font-semibold text-slate-100 leading-snug">
+                    ${safeUrl ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="hover:text-amber-300 transition-colors">${safeTitle} ↗</a>` : safeTitle}
+                  </div>
+                  ${n.summary && n.summary !== n.title ? `<p class="text-xs text-slate-400 leading-relaxed">${safeSummary}</p>` : ''}
+                </article>`;
+            }).join('')}
+          </div>` : (!MARKET_EXTRAS.newsLoading ? `<div class="p-6 text-center text-slate-500 text-xs">No articles match current filter.</div>` : '')}
       </div>`;
   }
 
@@ -1775,8 +1949,24 @@
       const [pid, fn] = btn.dataset.paneTab.split(':');
       state.activePaneId = pid;
       const p = state.panes.find((x) => x.id === pid);
-      if (p) { p.fn = fn; renderWorkspace(); }
+      if (p) {
+        p.fn = fn; renderWorkspace();
+        if (fn === 'NEWS' && !MARKET_EXTRAS.liveNews.length && !MARKET_EXTRAS.newsLoading) {
+          await fetchLiveNewsWire(); renderWorkspace();
+        }
+      }
       return;
+    }
+    if (btn.dataset.refreshNews) {
+      await fetchLiveNewsWire(); renderWorkspace(); return;
+    }
+    if (btn.dataset.newsLang) {
+      state.newsFilter = { ...(state.newsFilter || { lang: 'all', sent: 'all', kw: '' }), lang: btn.dataset.newsLang };
+      renderWorkspace(); return;
+    }
+    if (btn.dataset.newsSent) {
+      state.newsFilter = { ...(state.newsFilter || { lang: 'all', sent: 'all', kw: '' }), sent: btn.dataset.newsSent };
+      renderWorkspace(); return;
     }
     if (btn.dataset.setTf) {
       const [pid, tf] = btn.dataset.setTf.split(':');
@@ -1828,6 +2018,13 @@
 
   document.addEventListener('input', (e) => {
     if (e.target.dataset.dcf) { state.dcf[e.target.dataset.dcf] = parseFloat(e.target.value); renderWorkspace(); }
+    else if (e.target.id === 'news-kw-input') {
+      const pos = e.target.selectionStart;
+      state.newsFilter = { ...(state.newsFilter || { lang: 'all', sent: 'all', kw: '' }), kw: e.target.value };
+      renderWorkspace();
+      const el = document.getElementById('news-kw-input');
+      if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch {} }
+    }
   });
 
   // Global Search & Mnemonic Command Bar
